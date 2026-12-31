@@ -95,7 +95,9 @@ Agent 核心循环  src/core/agent.py      ← 消息 → LLM(流式) → tool_c
 | `schema.py` | 从类型注解 + docstring 推导 JSON Schema |
 | `loader.py` | 工具发现、加载、热重载、故障隔离 |
 | `skills.py` | 技能发现、清单注入、`use_skill`、启停状态 |
-| `mcp.py` | MCP stdio 客户端（并发安全、可取消、取消通知） |
+| `mcp.py` | MCP 客户端：stdio / streamable HTTP、并发安全、可取消、取消通知、鉴权注入与 401 自动续期重试 |
+| `mcp_oauth.py` | MCP OAuth 2.1：资源元数据发现（RFC 9728）、动态客户端注册（7591）、PKCE、换取与刷新令牌 |
+| `connector_store.py` | 连接器配置：校验与嗅探、密钥掩码、DPAPI 加密落盘、导入导出 |
 | `sandbox.py` | 工作区沙箱、双通道路径、三档读取、shell 越界写检测、可取消进程 |
 | `python_prelude.py` | `run_python` 写护栏 |
 | `approval.py` | 三档确认 + `request_approval` |
