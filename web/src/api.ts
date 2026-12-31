@@ -688,6 +688,32 @@ export async function testConnector(spec: ConnectorSpec): Promise<ConnectorTestR
   return res.json();
 }
 
+/**
+ * 发起 OAuth 授权：服务端发现端点、（必要时）动态注册客户端，
+ * 返回授权 URL 并在本机打开浏览器。redirect_uri 指向本服务的回调路由。
+ */
+export async function startConnectorOAuth(
+  name: string,
+  resourceMetadata = ""
+): Promise<{ authorize_url: string; state: string }> {
+  const res = await req("/api/connectors/oauth/start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, resource_metadata: resourceMetadata }),
+  });
+  if (!res.ok) throw new Error(await readError(res));
+  return res.json();
+}
+
+/** 轮询授权结果：前端据此在浏览器里点完「允许」后自动刷新列表 */
+export async function fetchConnectorOAuthStatus(
+  state: string
+): Promise<{ status: "pending" | "ok" | "error" | "unknown"; error?: string; name?: string }> {
+  const res = await req(`/api/connectors/oauth/status?state=${encodeURIComponent(state)}`);
+  if (!res.ok) throw new Error(await readError(res));
+  return res.json();
+}
+
 export async function toggleConnector(name: string, enabled: boolean): Promise<void> {
   const res = await req("/api/connectors/toggle", {
     method: "POST",

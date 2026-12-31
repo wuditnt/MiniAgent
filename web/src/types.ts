@@ -709,6 +709,8 @@ export interface ConnectorInfo {
   env: Record<string, string>;
   /** 自定义请求头（值为掩码） */
   headers: Record<string, string>;
+  /** 鉴权配置（密钥类字段为掩码） */
+  auth: ConnectorAuth;
   timeout: number;
   enabled: boolean;
   dangerous: boolean;
@@ -750,6 +752,38 @@ export interface ConnectorsData {
 }
 
 /** 新增/编辑连接器提交的字段 */
+/** 鉴权方式：auto = 连接时按 401 的 WWW-Authenticate 自动判定 */
+export type ConnectorAuthKind = "auto" | "none" | "bearer" | "api_key" | "oauth";
+
+/** OAuth 运行时缓存的令牌（服务端只回传掩码） */
+export interface ConnectorAuthTokens {
+  access_token?: string;
+  refresh_token?: string;
+  token_type?: string;
+  expires_at?: number;
+  scope?: string;
+}
+
+/**
+ * 连接器鉴权配置：字段名固定、不随 kind 变化，
+ * 这样切换方式时用户已填的值不会丢。
+ */
+export interface ConnectorAuth {
+  kind: ConnectorAuthKind;
+  /** bearer / api_key 共用的密钥 */
+  token?: string;
+  /** api_key：注入位置与名称 */
+  header?: string;
+  location?: "header" | "query";
+  query_param?: string;
+  /** oauth：留空则走自动发现 + 动态注册 */
+  client_id?: string;
+  client_secret?: string;
+  scopes?: string[];
+  authorization_server?: string;
+  tokens?: ConnectorAuthTokens;
+}
+
 export interface ConnectorSpec {
   name: string;
   display_name?: string;
@@ -761,6 +795,8 @@ export interface ConnectorSpec {
   headers?: Record<string, string>;
   cwd?: string;
   env?: Record<string, string>;
+  /** 鉴权配置（stdio 连接器不使用，凭据走 env） */
+  auth?: ConnectorAuth;
   timeout?: number;
   enabled?: boolean;
   dangerous?: boolean;
@@ -770,6 +806,13 @@ export interface ConnectorSpec {
 export interface ConnectorTestResult {
   ok: boolean;
   error?: string;
+  /** 401 时给出：建议切换到哪种鉴权（含 OAuth 发现的线索） */
+  auth_required?: {
+    hint: string;
+    resource_metadata?: string;
+    realm?: string;
+    challenge?: string;
+  };
   stderr?: string[];
   server_info?: Record<string, unknown>;
   tools?: { name: string; description: string }[];

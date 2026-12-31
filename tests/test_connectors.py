@@ -128,7 +128,10 @@ def test_normalize():
     )
     assert http_spec["transport"] == "http"
     assert http_spec["url"] == "https://example.com/mcp"
-    assert http_spec["headers"] == {"Authorization": "Bearer x"}
+    # Authorization 头会被认领成 auth（bearer），不再留在 headers 里重复注入
+    assert http_spec["headers"] == {}
+    assert http_spec["auth"]["kind"] == "bearer"
+    assert http_spec["auth"]["token"] == "x"
     assert http_spec["command"] == ""
 
     for raw in (

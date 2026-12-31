@@ -33,6 +33,7 @@ import {
   InputNumber,
   Modal,
   Segmented,
+  Select,
   Spin,
   Switch,
   Tag,
@@ -43,15 +44,19 @@ import type { MenuProps } from "antd";
 import {
   deleteConnector,
   exportConnectors,
+  fetchConnectorOAuthStatus,
   fetchConnectorPresets,
   fetchConnectors,
   importConnectors,
   retryConnector,
   saveConnector,
+  startConnectorOAuth,
   testConnector,
   toggleConnector,
 } from "../api";
 import type {
+  ConnectorAuth,
+  ConnectorAuthKind,
   ConnectorInfo,
   ConnectorPreset,
   ConnectorRuntime,
@@ -79,6 +84,16 @@ interface Draft {
   argsText: string;
   url: string;
   headers: EnvRow[];
+  /** 鉴权方式与各方式的字段（扁平保存，切换方式不丢已填内容） */
+  authKind: ConnectorAuthKind;
+  authToken: string;
+  authHeader: string;
+  authLocation: "header" | "query";
+  authQueryParam: string;
+  authClientId: string;
+  authClientSecret: string;
+  authScopes: string;
+  authServer: string;
   cwd: string;
   timeout: number;
   enabled: boolean;
@@ -88,9 +103,27 @@ interface Draft {
   disabledTools: string[];
 }
 
+/** 鉴权方式下拉：与截图一致的四项 + OAuth（手动配置） */
+const AUTH_OPTIONS: { value: ConnectorAuthKind; label: string }[] = [
+  { value: "auto", label: "自动检测认证（含 OAuth）" },
+  { value: "none", label: "无鉴权" },
+  { value: "bearer", label: "Bearer Token" },
+  { value: "api_key", label: "API Key" },
+  { value: "oauth", label: "OAuth 2.1（手动配置）" },
+];
+
+const AUTH_HINTS: Record<ConnectorAuthKind, string> = {
+  auto: "连接时先按无鉴权握手；若返回 401，会按 WWW-Authenticate 提示该改成哪种鉴权。",
+  none: "不附带任何凭据，适用于本机或内网直连的服务。",
+  bearer: "以 Authorization: Bearer <令牌> 的形式发送，最常用于 OAuth 之后拿到的访问令牌。",
+  api_key: "把密钥放进自定义请求头或查询参数，头名/参数名可自行指定。",
+  oauth: "填写 client_id / scopes 后可走授权码流程；留空则由服务端元数据自动发现。",
+};
+
 const NAME_RE = /^[A-Za-z0-9_-]{1,40}$/;
 
 function draftFrom(c?: ConnectorInfo): Draft {
+  const auth: ConnectorAuth = c?.auth || { kind: "auto" };
   return {
     name: c?.name || "",
     display_name: c?.display_name || "",
@@ -100,12 +133,38 @@ function draftFrom(c?: ConnectorInfo): Draft {
     argsText: (c?.args || []).join("\n"),
     url: c?.url || "",
     headers: Object.entries(c?.headers || {}).map(([k, v]) => ({ k, v })),
+    authKind: auth.kind || "auto",
+    authToken: auth.token || "",
+    authHeader: auth.header || "X-API-Key",
+    authLocation: auth.location || "header",
+    authQueryParam: auth.query_param || "api_key",
+    authClientId: auth.client_id || "",
+    authClientSecret: auth.client_secret || "",
+    authScopes: (auth.scopes || []).join(" "),
+    authServer: auth.authorization_server || "",
     cwd: c?.cwd || "",
     timeout: c?.timeout || 30,
     enabled: c?.enabled ?? true,
     dangerous: c?.dangerous ?? true,
     env: Object.entries(c?.env || {}).map(([k, v]) => ({ k, v })),
     disabledTools: [...(c?.disabled_tools || [])],
+  };
+}
+
+function authFrom(draft: Draft): ConnectorAuth {
+  return {
+    kind: draft.authKind,
+    token: draft.authToken,
+    header: draft.authHeader.trim() || "X-API-Key",
+    location: draft.authLocation,
+    query_param: draft.authQueryParam.trim() || "api_key",
+    client_id: draft.authClientId.trim(),
+    client_secret: draft.authClientSecret,
+    scopes: draft.authScopes
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean),
+    authorization_server: draft.authServer.trim(),
   };
 }
 
@@ -132,6 +191,7 @@ function specFrom(draft: Draft): ConnectorSpec {
       .filter(Boolean),
     url: draft.transport === "http" ? draft.url.trim() : "",
     headers: draft.transport === "http" ? headers : {},
+    auth: draft.transport === "http" ? authFrom(draft) : { kind: "none" },
     cwd: draft.cwd.trim(),
     env,
     timeout: draft.timeout,
@@ -161,6 +221,8 @@ export default function ConnectorsPage({ remote }: Props) {
   const [running, setRunning] = useState(0);
   const [items, setItems] = useState<ConnectorInfo[]>([]);
   const [query, setQuery] = useState("");
+  /** 启停筛选：默认全部，不参与排序（排序固定按名称） */
+  const [enableFilter, setEnableFilter] = useState<"all" | "on" | "off">("all");
 
   const [editorOpen, setEditorOpen] = useState(false);
   const [editing, setEditing] = useState<ConnectorInfo | null>(null);
@@ -174,11 +236,69 @@ export default function ConnectorsPage({ remote }: Props) {
   const [retrying, setRetrying] = useState("");
   const [toggling, setToggling] = useState("");
   const [importing, setImporting] = useState(false);
+  /** 正在等待浏览器完成 OAuth 授权的连接器名（空 = 没有进行中的授权） */
+  const [authorizing, setAuthorizing] = useState("");
+  /** 打开编辑器时的表单快照：与当前 draft 比较即可判断「有没有改过」 */
+  const [baseline, setBaseline] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
 
   const locked = remote || !mcpEnabled || running > 0;
+  /** 表单是否偏离打开时的快照（决定保存按钮亮/灰） */
+  const dirty = JSON.stringify(draft) !== baseline;
 
-  async function reload() {
+  /**
+   * 发起 OAuth：先落盘当前草稿（服务端是从配置里读连接器去发现端点的），
+   * 再把鉴权方式固定成 oauth，然后在浏览器里完成授权。
+   */
+  async function authorize() {
+    const spec = specFrom(draft);
+    if (!NAME_RE.test(spec.name)) {
+      message.warning("请先填写合法的连接器标识");
+      return;
+    }
+    if (!spec.url) {
+      message.warning("请先填写服务地址");
+      return;
+    }
+    setAuthorizing(spec.name);
+    try {
+      await saveConnector({
+        ...spec,
+        transport: "http",
+        auth: { ...(spec.auth || { kind: "oauth" }), kind: "oauth" },
+      });
+      setDraft((prev) => ({ ...prev, authKind: "oauth" }));
+      const { state } = await startConnectorOAuth(spec.name);
+      for (let i = 0; i < 160; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        const st = await fetchConnectorOAuthStatus(state);
+        if (st.status === "ok") {
+          message.success("授权完成");
+          const list = await reload();
+          // 授权结果（client_id / 令牌）是服务端写进配置的：回填到表单，
+          // 否则用户随后点保存会把它们当成「空值」提交，覆盖掉刚拿到的凭据。
+          const fresh = list.find((c) => c.name === spec.name);
+          if (fresh) {
+            setEditing(fresh);
+            // 用服务端结果重设表单，顺带重置快照：此时没有待保存的修改
+            resetDraft(draftFrom(fresh));
+          }
+          return;
+        }
+        if (st.status === "error" || st.status === "unknown") {
+          message.error(st.error || "授权未完成");
+          return;
+        }
+      }
+      message.warning("等待授权超时，请重新发起");
+    } catch (e) {
+      message.error((e as Error).message);
+    } finally {
+      setAuthorizing("");
+    }
+  }
+
+  async function reload(): Promise<ConnectorInfo[]> {
     setLoading(true);
     try {
       const data = await fetchConnectors();
@@ -186,8 +306,10 @@ export default function ConnectorsPage({ remote }: Props) {
       setRuntime(data.runtime);
       setMcpEnabled(data.mcp_enabled);
       setRunning(data.running || 0);
+      return data.connectors;
     } catch (e) {
       message.error((e as Error).message);
+      return [];
     } finally {
       setLoading(false);
     }
@@ -208,18 +330,35 @@ export default function ConnectorsPage({ remote }: Props) {
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return items;
-    return items.filter((c) =>
-      [c.display_name, c.name, c.description, c.command]
+    const list = items.filter((c) => {
+      if (enableFilter === "on" && !c.enabled) return false;
+      if (enableFilter === "off" && c.enabled) return false;
+      if (!q) return true;
+      return [c.display_name, c.name, c.description, c.command]
         .join(" ")
         .toLowerCase()
-        .includes(q)
-    );
-  }, [items, query]);
+        .includes(q);
+    });
+    // 固定按名称排：启停状态变化后卡片不会跳位置；中文按拼音比较
+    return list
+      .slice()
+      .sort((a, b) =>
+        (a.display_name || a.name).localeCompare(b.display_name || b.name, "zh-Hans-CN")
+      );
+  }, [items, query, enableFilter]);
+
+  /**
+   * 重置表单并同步快照：打开编辑器、授权回填后都走这里，
+   * 保证「刚打开/刚同步完」时保存按钮是灰的。
+   */
+  function resetDraft(next: Draft) {
+    setDraft(next);
+    setBaseline(JSON.stringify(next));
+  }
 
   function openCreate() {
     setEditing(null);
-    setDraft(draftFrom());
+    resetDraft(draftFrom());
     setTestResult(null);
     setPresetHint("");
     setEditorOpen(true);
@@ -227,7 +366,7 @@ export default function ConnectorsPage({ remote }: Props) {
 
   function openEdit(c: ConnectorInfo) {
     setEditing(c);
-    setDraft(draftFrom(c));
+    resetDraft(draftFrom(c));
     setTestResult(null);
     setPresetHint("");
     setEditorOpen(true);
@@ -239,7 +378,7 @@ export default function ConnectorsPage({ remote }: Props) {
     let n = 2;
     while (items.some((c) => c.name === name)) name = `${p.key}-${n++}`;
     setEditing(null);
-    setDraft({
+    resetDraft({
       ...draftFrom(),
       name,
       display_name: p.display_name,
@@ -534,6 +673,15 @@ export default function ConnectorsPage({ remote }: Props) {
             onChange={(e) => setQuery(e.target.value)}
             className="connectors-search"
           />
+          <Segmented
+            value={enableFilter}
+            onChange={(v) => setEnableFilter(v as "all" | "on" | "off")}
+            options={[
+              { label: "全部", value: "all" },
+              { label: "已启用", value: "on" },
+              { label: "已禁用", value: "off" },
+            ]}
+          />
           <span className="page-sub">
             {items.length ? `共 ${items.length} 个连接器` : ""}
           </span>
@@ -544,9 +692,13 @@ export default function ConnectorsPage({ remote }: Props) {
             <div className="connectors-empty">
               <Empty
                 image={Empty.PRESENTED_IMAGE_SIMPLE}
-                description={query ? "没有匹配的连接器" : "还没有连接器"}
+                description={
+                  query || enableFilter !== "all"
+                    ? "没有符合条件的连接器"
+                    : "还没有连接器"
+                }
               >
-                {!query && (
+                {!query && enableFilter === "all" && (
                   <Button type="primary" icon={<PlusOutlined />} onClick={openCreate} disabled={locked}>
                     添加自定义连接器
                   </Button>
@@ -659,7 +811,7 @@ export default function ConnectorsPage({ remote }: Props) {
           <Button
             type="primary"
             loading={saving}
-            disabled={locked}
+            disabled={locked || !dirty}
             onClick={() => void onSave()}
           >
             保存
@@ -817,6 +969,156 @@ export default function ConnectorsPage({ remote }: Props) {
                 Streamable HTTP 端点；请填写 http(s):// 开头的完整地址。
               </span>
             </div>
+
+            <div className="connector-field">
+              <label>鉴权方式</label>
+              <Select
+                value={draft.authKind}
+                options={AUTH_OPTIONS}
+                onChange={(v) => setDraft({ ...draft, authKind: v })}
+              />
+              <span className="connector-hint">{AUTH_HINTS[draft.authKind]}</span>
+            </div>
+
+            {draft.authKind === "bearer" && (
+              <div className="connector-field">
+                <label>访问令牌</label>
+                <Input.Password
+                  value={draft.authToken}
+                  placeholder="粘贴 Bearer Token"
+                  onChange={(e) => setDraft({ ...draft, authToken: e.target.value })}
+                />
+                <span className="connector-hint">
+                  以 Authorization: Bearer … 发送；已保存的值以 *** 开头显示，不改动即原样保留。
+                </span>
+              </div>
+            )}
+
+            {draft.authKind === "api_key" && (
+              <>
+                <div className="connector-field">
+                  <label>密钥位置</label>
+                  <Segmented
+                    value={draft.authLocation}
+                    options={[
+                      { label: "请求头", value: "header" },
+                      { label: "查询参数", value: "query" },
+                    ]}
+                    onChange={(v) =>
+                      setDraft({ ...draft, authLocation: v as "header" | "query" })
+                    }
+                  />
+                </div>
+                <div className="connector-field">
+                  <label>{draft.authLocation === "header" ? "头名" : "参数名"}</label>
+                  <Input
+                    value={
+                      draft.authLocation === "header"
+                        ? draft.authHeader
+                        : draft.authQueryParam
+                    }
+                    placeholder={
+                      draft.authLocation === "header" ? "X-API-Key" : "api_key"
+                    }
+                    onChange={(e) =>
+                      setDraft(
+                        draft.authLocation === "header"
+                          ? { ...draft, authHeader: e.target.value }
+                          : { ...draft, authQueryParam: e.target.value }
+                      )
+                    }
+                  />
+                </div>
+                <div className="connector-field">
+                  <label>密钥</label>
+                  <Input.Password
+                    value={draft.authToken}
+                    placeholder="粘贴 API Key"
+                    onChange={(e) => setDraft({ ...draft, authToken: e.target.value })}
+                  />
+                  <span className="connector-hint">
+                    已保存的值以 *** 开头显示，不改动即原样保留。
+                  </span>
+                </div>
+              </>
+            )}
+
+            {draft.authKind === "oauth" && (
+              <>
+                <div className="connector-field">
+                  <label>客户端 ID</label>
+                  <Input
+                    value={draft.authClientId}
+                    placeholder="留空则由服务端元数据自动注册"
+                    onChange={(e) => setDraft({ ...draft, authClientId: e.target.value })}
+                  />
+                </div>
+                <div className="connector-field">
+                  <label>客户端密钥</label>
+                  <Input.Password
+                    value={draft.authClientSecret}
+                    placeholder="公有客户端留空"
+                    onChange={(e) =>
+                      setDraft({ ...draft, authClientSecret: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="connector-field">
+                  <label>授权范围</label>
+                  <Input
+                    value={draft.authScopes}
+                    placeholder="空格分隔，例如 read write"
+                    onChange={(e) => setDraft({ ...draft, authScopes: e.target.value })}
+                  />
+                </div>
+                <div className="connector-field">
+                  <label>授权服务器</label>
+                  <Input
+                    value={draft.authServer}
+                    placeholder="留空则按 401 的 resource_metadata 自动发现"
+                    onChange={(e) => setDraft({ ...draft, authServer: e.target.value })}
+                  />
+                </div>
+              </>
+            )}
+
+            {/* 授权入口对 auto 也开放：这个端点是不是 OAuth 只有试连才知道，
+                等用户先切到「OAuth 手动配置」再授权，多绕一步且容易以为没有入口 */}
+            {(draft.authKind === "oauth" || draft.authKind === "auto") && (
+              <div className="connector-field">
+                <label>授权</label>
+                <div className="connector-oauth-row">
+                  <Button
+                    icon={<ApiOutlined />}
+                    loading={authorizing === draft.name}
+                    disabled={locked || saving || authorizing !== ""}
+                    onClick={() => void authorize()}
+                  >
+                    {editing?.auth?.kind === "oauth" &&
+                    editing?.auth?.tokens?.access_token
+                      ? "重新授权"
+                      : "发起授权"}
+                  </Button>
+                  {draft.authKind === "oauth" ? (
+                    <span className="connector-hint">
+                      自动保存后在本机浏览器打开授权页，完成后本页自动刷新。
+                    </span>
+                  ) : (
+                    <span className="connector-hint">
+                      先试连：返回 401 且要求 OAuth 时，点这里直接走授权流程。
+                    </span>
+                  )}
+                </div>
+                {editing?.auth?.tokens?.expires_at ? (
+                  <span className="connector-hint">
+                    令牌到期：
+                    {new Date(
+                      (editing.auth.tokens.expires_at || 0) * 1000
+                    ).toLocaleString("zh-CN")}
+                  </span>
+                ) : null}
+              </div>
+            )}
 
             <div className="connector-field">
               <label>请求头</label>
@@ -1003,6 +1305,40 @@ export default function ConnectorsPage({ remote }: Props) {
                   <CloseCircleFilled /> 连接失败
                 </div>
                 <div className="connector-test-error">{testResult.error || "未知错误"}</div>
+                {/* 401 时给出「一键切到建议方式」，用户不用自己判断填哪种凭据 */}
+                {testResult.auth_required && (
+                  <div className="connector-auth-tip">
+                    <span>
+                      建议把鉴权方式改为
+                      <b>
+                        {" "}
+                        {
+                          AUTH_OPTIONS.find(
+                            (o) => o.value === testResult.auth_required?.hint
+                          )?.label
+                        }
+                      </b>
+                    </span>
+                    <Button
+                      size="small"
+                      type="link"
+                      onClick={() => {
+                        const hint = (testResult.auth_required?.hint ||
+                          "api_key") as ConnectorAuthKind;
+                        if (hint === "oauth") {
+                          setDraft({ ...draft, authKind: "oauth" });
+                          void authorize();
+                          return;
+                        }
+                        setDraft({ ...draft, authKind: hint });
+                      }}
+                    >
+                      {testResult.auth_required?.hint === "oauth"
+                        ? "去授权"
+                        : "立即切换"}
+                    </Button>
+                  </div>
+                )}
                 {!!testResult.stderr?.length && (
                   <pre className="connector-test-stderr">{testResult.stderr.join("\n")}</pre>
                 )}

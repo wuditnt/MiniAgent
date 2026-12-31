@@ -21,12 +21,14 @@ from __future__ import annotations
 
 import csv
 import errno
+import html
 import io
 import json
 import os
 import queue
 from collections import deque
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -34,6 +36,7 @@ import subprocess
 import threading
 import time
 import uuid
+import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
@@ -45,12 +48,33 @@ from core import connector_presets
 from core import connector_store
 from core import events
 from core import logging_setup
+from core import mcp_oauth
 from core import model_config
 from core import scope as scope_var
 from core import settings
 from core import workspace_config
 from core.images import ATTACH_NOTE
 from core.tool_search import STANDARD_HIDDEN_GROUPS
+
+#: OAuth 授权过程中的临时状态：state → {name, verifier, endpoints, …}。
+#: 只存内存：授权是几秒钟的交互，进程重启后重新发起即可，不写盘。
+_OAUTH_PENDING: dict[str, dict] = {}
+_OAUTH_LOCK = threading.Lock()
+#: 超过这个时长还没回来就认为用户放弃了，允许重新发起
+_OAUTH_TTL = 600.0
+#: 同一连接器的刷新串行化：多线程同时发现过期时只刷一次（refresh_token 会被轮换）
+_oauth_refresh_gate = mcp_oauth.RefreshGate()
+
+
+def _prune_oauth_pending() -> None:
+    """清掉超时未完成的授权（用户关掉浏览器就再也不会回来了）。调用方持锁。"""
+    now = time.time()
+    for key in [
+        k
+        for k, v in _OAUTH_PENDING.items()
+        if now - float(v.get("created") or 0) > _OAUTH_TTL
+    ]:
+        _OAUTH_PENDING.pop(key, None)
 # brief 不再从 core.ui 导入：它会把 \n 换成 ⏎ 给终端单行展示用，
 # SSE 路径（confirm_request / tool 事件）需要保留真实换行让前端代码块渲染。
 
@@ -3068,6 +3092,10 @@ class _RequestHandler(BaseHTTPRequestHandler):
             self._handle_connector_presets()
         elif route == "/api/connectors/export":
             self._handle_connector_export()
+        elif route == "/api/connectors/oauth/callback":
+            self._handle_oauth_callback(parse_qs(parsed.query))
+        elif route == "/api/connectors/oauth/status":
+            self._handle_oauth_status(parse_qs(parsed.query))
         elif route == "/api/skills":
             self._handle_skills_list()
         elif route == "/api/skills/detail":
@@ -3168,6 +3196,8 @@ class _RequestHandler(BaseHTTPRequestHandler):
             self._handle_connector_retry()
         elif route == "/api/connectors/import":
             self._handle_connector_import()
+        elif route == "/api/connectors/oauth/start":
+            self._handle_oauth_start()
         else:
             m = re.match(r"^/api/models/([^/]+)/(test|activate)$", route)
             if m:
@@ -4485,6 +4515,231 @@ class _RequestHandler(BaseHTTPRequestHandler):
             return True
         return False
 
+    # ---------------------------------------------------------- OAuth 授权
+
+    def _oauth_redirect_uri(self) -> str:
+        """回调复用本服务的一个 GET 路由，不用另起监听端口。
+
+        必须写 127.0.0.1：授权在用户本机浏览器里完成，用局域网 IP 会让
+        授权服务器的 loopback 回调校验失效。
+        """
+        return f"http://127.0.0.1:{self.web.port}/api/connectors/oauth/callback"
+
+    def _oauth_html(self, ok: bool, title: str, detail: str) -> None:
+        """给浏览器看的收尾页：用户走完授权后回到应用，不需要再点任何东西。"""
+        color = "#52c41a" if ok else "#ff4d4f"
+        body = (
+            "<!doctype html><html><head><meta charset='utf-8'>"
+            f"<title>{html.escape(title)}</title></head>"
+            "<body style=\"font-family:-apple-system,'Microsoft YaHei',sans-serif;"
+            "display:flex;height:100vh;align-items:center;justify-content:center;margin:0\">"
+            "<div style='text-align:center;max-width:560px;padding:0 24px'>"
+            f"<h2 style='color:{color};margin:0 0 12px'>{html.escape(title)}</h2>"
+            f"<p style='color:#595959;line-height:1.7'>{html.escape(detail)}</p>"
+            "</div></body></html>"
+        ).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _probe_resource_metadata(self, url: str) -> str:
+        """发一次 initialize，从 401 的 WWW-Authenticate 里取 resource_metadata。
+
+        这是规范给的权威线索：比按路径猜 well-known 可靠——服务端在两个位置
+        发布的元数据可能不一样（猜错会丢掉预置的 client_id，进而误走动态注册）。
+        """
+        from core.mcp import AuthRequired, MCPHttpClient
+
+        client = MCPHttpClient(name="oauth-probe", url=url, timeout=15.0)
+        try:
+            client.start()
+        except AuthRequired as e:
+            return e.resource_metadata
+        except Exception:  # noqa: BLE001 —— 探测失败就退回按路径猜
+            return ""
+        finally:
+            client.stop()
+        return ""
+
+    def _handle_oauth_start(self) -> None:
+        """发起授权：发现端点 → （必要时）动态注册 → 给出授权 URL 并打开浏览器。"""
+        if not self._connector_target() or self._connector_running_guard():
+            return
+        body = self._read_body()
+        if body is None:
+            self._fail(400, "请求体必须是 JSON")
+            return
+        name = str(body.get("name") or "").strip()
+        if not name:
+            self._fail(400, "缺少连接器标识")
+            return
+        spec = connector_store.load()["servers"].get(name)
+        if not spec:
+            self._fail(404, "连接器不存在")
+            return
+        if spec.get("transport") != "http":
+            self._fail(400, "只有 HTTP 连接器需要 OAuth 授权")
+            return
+        auth = dict(spec.get("auth") or {})
+        redirect_uri = self._oauth_redirect_uri()
+        try:
+            metadata_url = str(body.get("resource_metadata") or "")
+            if not metadata_url:
+                metadata_url = self._probe_resource_metadata(spec.get("url", ""))
+            endpoints = mcp_oauth.discover(
+                spec.get("url", ""),
+                resource_metadata=metadata_url,
+                authorization_server=str(auth.get("authorization_server") or ""),
+            )
+            # 用户填的 scope 优先；没填就用服务端声明的（少了它有的网关会拒签）
+            scopes = list(auth.get("scopes") or []) or list(
+                endpoints.get("scopes_supported") or []
+            )
+            # client_id 优先级：用户手填 > 元数据预置 > 动态注册
+            client_id = str(auth.get("client_id") or "") or str(
+                endpoints.get("client_id") or ""
+            )
+            client_secret = str(auth.get("client_secret") or "")
+            if not client_id:
+                registered = mcp_oauth.register_client(
+                    str(endpoints.get("registration_endpoint") or ""),
+                    redirect_uri,
+                    scopes=scopes,
+                )
+                client_id = registered["client_id"]
+                client_secret = registered["client_secret"]
+            verifier, challenge = mcp_oauth.make_pkce()
+            state = secrets.token_urlsafe(18)
+            url = mcp_oauth.build_authorize_url(
+                endpoints, client_id, redirect_uri, state, challenge, scopes=scopes
+            )
+        except mcp_oauth.OAuthError as e:
+            self._fail(400, str(e))
+            return
+
+        with _OAUTH_LOCK:
+            _prune_oauth_pending()
+            _OAUTH_PENDING[state] = {
+                "name": name,
+                "status": "pending",
+                "error": "",
+                "verifier": verifier,
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "endpoints": endpoints,
+                "redirect_uri": redirect_uri,
+                "created": time.time(),
+            }
+        # 动态注册拿到的 client_id 立刻落盘：重试授权时不必再注册一个新客户端
+        if client_id != str(auth.get("client_id") or ""):
+            try:
+                connector_store.upsert(
+                    name,
+                    {
+                        **spec,
+                        "auth": {
+                            **auth,
+                            "kind": "oauth",
+                            "client_id": client_id,
+                            "client_secret": client_secret,
+                        },
+                    },
+                )
+            except (connector_store.ConnectorError, OSError):
+                pass
+        threading.Thread(
+            target=webbrowser.open, args=(url,), daemon=True
+        ).start()
+        self._json({"authorize_url": url, "state": state, "redirect_uri": redirect_uri})
+
+    def _handle_oauth_callback(self, qs) -> None:
+        """授权服务器把我们重定向回来：换令牌、写配置、热加载。
+
+        这里不做登录/本机校验：请求来自用户浏览器的重定向，凭据是只用一次的
+        state；写回的也只是该连接器自己的令牌。
+        """
+
+        def first(key: str) -> str:
+            return (qs.get(key) or [""])[0]
+
+        state = first("state")
+        with _OAUTH_LOCK:
+            _prune_oauth_pending()
+            pending = _OAUTH_PENDING.get(state)
+        if not pending:
+            self._oauth_html(
+                False, "授权失败", "state 无效或已过期，请回到 MiniAgent 重新发起授权。"
+            )
+            return
+        denied = first("error")
+        if denied:
+            pending["status"] = "error"
+            pending["error"] = f"授权被拒绝：{denied} {first('error_description')}".strip()
+            self._oauth_html(False, "授权未完成", pending["error"])
+            return
+        try:
+            tokens = mcp_oauth.exchange_code(
+                pending["endpoints"],
+                pending["client_id"],
+                pending["client_secret"],
+                first("code"),
+                pending["verifier"],
+                pending["redirect_uri"],
+            )
+        except mcp_oauth.OAuthError as e:
+            pending["status"] = "error"
+            pending["error"] = str(e)
+            self._oauth_html(False, "授权失败", str(e))
+            return
+
+        name = pending["name"]
+        try:
+            spec = connector_store.load()["servers"].get(name) or {}
+            auth = dict(spec.get("auth") or {})
+            auth.update(
+                {
+                    "kind": "oauth",
+                    "client_id": pending["client_id"],
+                    "client_secret": pending["client_secret"],
+                    # 记住发现到的授权服务器，后续刷新不必再走一遍发现
+                    "authorization_server": str(
+                        pending["endpoints"].get("issuer") or ""
+                    ),
+                    "tokens": tokens,
+                }
+            )
+            connector_store.upsert(name, {**spec, "auth": auth})
+        except (connector_store.ConnectorError, OSError) as e:
+            pending["status"] = "error"
+            pending["error"] = f"令牌已拿到但写入配置失败：{e}"
+            self._oauth_html(False, "保存失败", pending["error"])
+            return
+        if self.web.mcp is not None:
+            self.web.mcp.reload(name)
+        pending["status"] = "ok"
+        self._oauth_html(
+            True, "授权完成", f"{name} 已授权成功，可以关闭此页面回到 MiniAgent。"
+        )
+
+    def _handle_oauth_status(self, qs) -> None:
+        """前端轮询用：授权完成后自动刷新连接器列表。"""
+        state = (qs.get("state") or [""])[0]
+        with _OAUTH_LOCK:
+            _prune_oauth_pending()
+            pending = _OAUTH_PENDING.get(state)
+        if not pending:
+            self._json({"status": "unknown", "error": ""})
+            return
+        self._json(
+            {
+                "status": pending["status"],
+                "error": pending["error"],
+                "name": pending["name"],
+            }
+        )
+
     @staticmethod
     def _connector_item(name: str, spec: dict, state: dict | None) -> dict:
         state = state or {}
@@ -4508,6 +4763,8 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 k: connector_store.mask_value(v)
                 for k, v in (spec.get("headers") or {}).items()
             },
+            # 鉴权配置里也有密钥（token / client_secret / OAuth 缓存），同样只回传掩码
+            "auth": connector_store.mask_auth(spec.get("auth") or {}),
             "timeout": spec.get("timeout", 30),
             "enabled": bool(spec.get("enabled", True)),
             "dangerous": bool(spec.get("dangerous", True)),
@@ -4548,7 +4805,8 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 items.append(self._connector_item(
                     name, {"command": st.get("command", "")}, st
                 ))
-        items.sort(key=lambda x: (not x["enabled"], x["display_name"].lower()))
+        # 只按名称排：启用状态变化不该让卡片在列表里跳位置
+        items.sort(key=lambda x: x["display_name"].lower())
         self._json({
             "connectors": items,
             "runtime": runtime,
@@ -4609,6 +4867,15 @@ class _RequestHandler(BaseHTTPRequestHandler):
                         warnings.append(
                             f"{name}: 请求头 {', '.join(lost)} 未随导出文件携带，已跳过，请手动补填"
                         )
+                if isinstance(payload.get("auth"), dict):
+                    merged, lost = connector_store.merge_auth_masked(
+                        (current.get(name) or {}).get("auth") or {}, payload["auth"]
+                    )
+                    payload["auth"] = merged
+                    if lost:
+                        warnings.append(
+                            f"{name}: 鉴权 {', '.join(lost)} 未随导出文件携带，已跳过，请手动补填"
+                        )
                 spec = connector_store.normalize(name, payload)
                 connector_store.upsert(name, payload)
                 self.web.mcp.reload(name)
@@ -4647,6 +4914,11 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 existing.get("headers") or {}, body["headers"]
             )
             body = {**body, "headers": merged}
+        if isinstance(body.get("auth"), dict):
+            merged, _lost = connector_store.merge_auth_masked(
+                existing.get("auth") or {}, body["auth"]
+            )
+            body = {**body, "auth": merged}
         try:
             spec = connector_store.normalize(name, body)
             connector_store.upsert(name, body)
@@ -4683,6 +4955,11 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 existing.get("headers") or {}, body["headers"]
             )
             body = {**body, "headers": merged}
+        if isinstance(body.get("auth"), dict):
+            merged, _lost = connector_store.merge_auth_masked(
+                existing.get("auth") or {}, body["auth"]
+            )
+            body = {**body, "auth": merged}
         try:
             spec = connector_store.normalize(name, body)
         except connector_store.ConnectorError as e:

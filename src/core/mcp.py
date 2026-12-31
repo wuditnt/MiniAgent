@@ -41,6 +41,7 @@ import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
@@ -67,6 +68,77 @@ _NAME_OK = re.compile(r"[^A-Za-z0-9_-]")
 
 class MCPError(RuntimeError):
     """MCP 协议层错误。"""
+
+
+class AuthRequired(MCPError):
+    """服务端要求鉴权（401）。
+
+    与普通 MCPError 的区别是「能指导用户下一步做什么」：把
+    `WWW-Authenticate` 里的线索解析出来，界面据此提示选哪种鉴权方式。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        hint: str = "api_key",
+        resource_metadata: str = "",
+        realm: str = "",
+        challenge: str = "",
+    ) -> None:
+        super().__init__(message)
+        #: none / bearer / api_key / oauth —— 建议用户切换到的鉴权方式
+        self.hint = hint
+        self.resource_metadata = resource_metadata
+        self.realm = realm
+        self.challenge = challenge
+
+    def to_dict(self) -> dict:
+        return {
+            "hint": self.hint,
+            "resource_metadata": self.resource_metadata,
+            "realm": self.realm,
+            "challenge": self.challenge,
+        }
+
+
+#: `WWW-Authenticate: Bearer realm="x", resource_metadata="https://…"` 里的键值对
+_CHALLENGE_PARAM_RE = re.compile(r'([\w.-]+)\s*=\s*"([^"]*)"')
+
+
+def parse_www_authenticate(value: str) -> dict:
+    """把 WWW-Authenticate 拍平成小写键的字典；解析不出就是空字典。"""
+    text = (value or "").strip()
+    if not text:
+        return {}
+    scheme = text.split(" ", 1)[0].lower()
+    params = {k.lower(): v for k, v in _CHALLENGE_PARAM_RE.findall(text)}
+    return {"scheme": scheme, **params}
+
+
+def auth_hint_from_challenge(challenge: dict) -> str:
+    """按 challenge 猜该用哪种鉴权。
+
+    只做「有线索才判断」：带 resource_metadata 才认为要 OAuth（MCP 2025-06-18
+    起的规范形态）；只声明 Bearer 就提示填 token；什么都没有说明是自定义头鉴权。
+    """
+    if challenge.get("resource_metadata") or challenge.get("authorization_uri"):
+        return "oauth"
+    if challenge.get("scheme") == "bearer":
+        return "bearer"
+    return "api_key"
+
+
+def _auth_message(hint: str, method: str, realm: str) -> str:
+    where = f"（{realm}）" if realm else ""
+    if hint == "oauth":
+        return (
+            f"{method} 需要 OAuth 授权{where}："
+            "请在连接器设置里把鉴权方式改成「自动检测认证（含 OAuth）」后完成授权"
+        )
+    if hint == "bearer":
+        return f"{method} 需要 Bearer Token{where}：请填写访问令牌"
+    return f"{method} 需要 API Key{where}：请填写密钥与头名"
 
 
 #: `python` / `python3` / `python3.12` / `python.exe` 这类「裸解释器名」
@@ -501,10 +573,16 @@ class MCPHttpClient:
         url: str,
         headers: dict[str, str] | None = None,
         timeout: float = 30.0,
+        auth: dict | None = None,
+        on_unauthorized=None,
     ) -> None:
         self.name = name
         self.url = url
         self.headers = {str(k): str(v) for k, v in (headers or {}).items() if k}
+        #: 鉴权配置（见 connector_store.normalize 的 auth 子对象）
+        self.auth = dict(auth or {})
+        #: 401 时调用：返回新的 tokens 字典则重试一次，返回 None 则原样报错
+        self.on_unauthorized = on_unauthorized
         self.timeout = timeout
         self.server_info: dict = {}
         self.on_notification = None
@@ -550,7 +628,7 @@ class MCPHttpClient:
         # 规范允许客户端 DELETE 结束会话；失败无所谓（服务端可能不支持）
         try:
             req = urllib.request.Request(
-                self.url, method="DELETE", headers=self._http_headers()
+                self._request_url(), method="DELETE", headers=self._http_headers()
             )
             urllib.request.urlopen(req, timeout=min(timeout, 3.0)).close()
         except Exception:  # noqa: BLE001
@@ -565,14 +643,76 @@ class MCPHttpClient:
             "MCP-Protocol-Version": PROTOCOL_VERSION,
         }
         headers.update(self.headers)
+        self._apply_auth(headers)
         if self._session_id:
             headers["Mcp-Session-Id"] = self._session_id
         return headers
 
+    # ---------------------------------------------------------- 鉴权
+
+    def _auth_token(self) -> str:
+        """运行时令牌：OAuth 用缓存 token，其它用手填值。"""
+        tokens = self.auth.get("tokens") or {}
+        return str(tokens.get("access_token") or self.auth.get("token") or "").strip()
+
+    def _apply_auth(self, headers: dict) -> None:
+        """按 kind 注入凭据；已手写的同名头优先，不覆盖用户显式配置。"""
+        kind = str(self.auth.get("kind") or "none").lower()
+        token = self._auth_token()
+        if not token:
+            return
+        if kind in ("bearer", "oauth"):
+            if not any(k.lower() == "authorization" for k in headers):
+                token_type = str((self.auth.get("tokens") or {}).get("token_type") or "Bearer")
+                headers["Authorization"] = f"{token_type} {token}"
+        elif kind == "api_key" and (self.auth.get("location") or "header") == "header":
+            key = str(self.auth.get("header") or "X-API-Key")
+            if not any(k.lower() == key.lower() for k in headers):
+                headers[key] = token
+
+    def _request_url(self) -> str:
+        """API Key 支持放在 query（少数服务只认 ?key=），其余情况就是原地址。"""
+        if str(self.auth.get("kind") or "").lower() != "api_key":
+            return self.url
+        if (self.auth.get("location") or "header") != "query":
+            return self.url
+        token = self._auth_token()
+        if not token:
+            return self.url
+        param = str(self.auth.get("query_param") or "api_key")
+        sep = "&" if "?" in self.url else "?"
+        return f"{self.url}{sep}{urllib.parse.quote(param)}={urllib.parse.quote(token)}"
+
     def _post(self, payload: dict) -> list[dict]:
+        """发一个 JSON-RPC 请求；401 时先尝试续期令牌，成功就重试一次。"""
+        try:
+            return self._post_once(payload)
+        except AuthRequired:
+            if not self._renew_auth():
+                raise
+            return self._post_once(payload)
+
+    def _renew_auth(self) -> bool:
+        """续期令牌并写回本客户端；返回是否拿到了新令牌。"""
+        fresh = self._try_refresh()
+        if not fresh:
+            return False
+        self.auth = {**self.auth, "tokens": {**fresh}}
+        return True
+
+    def _try_refresh(self) -> dict | None:
+        """调用上层注入的续期回调；失败一律当作「没有新令牌」，按原错误上抛。"""
+        if self.on_unauthorized is None:
+            return None
+        try:
+            return self.on_unauthorized()
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _post_once(self, payload: dict) -> list[dict]:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
-            self.url, data=data, method="POST", headers=self._http_headers()
+            self._request_url(), data=data, method="POST", headers=self._http_headers()
         )
         method = payload.get("method", "?")
         try:
@@ -591,6 +731,22 @@ class MCPHttpClient:
             except Exception:  # noqa: BLE001
                 pass
             self._errors.append(f"HTTP {e.code} {e.reason} {detail}".strip())
+            challenge_text = ""
+            try:
+                challenge_text = e.headers.get("WWW-Authenticate", "") if e.headers else ""
+            except Exception:  # noqa: BLE001
+                challenge_text = ""
+            if e.code == 401:
+                # 401 不是「坏了」，而是「还没给凭据」：解析 challenge 直接告诉用户填什么
+                challenge = parse_www_authenticate(challenge_text)
+                hint = auth_hint_from_challenge(challenge)
+                raise AuthRequired(
+                    _auth_message(hint, method, str(challenge.get("realm") or "")),
+                    hint=hint,
+                    resource_metadata=str(challenge.get("resource_metadata") or ""),
+                    realm=str(challenge.get("realm") or ""),
+                    challenge=challenge_text,
+                ) from e
             raise MCPError(
                 f"{method} HTTP {e.code} {e.reason}" + (f"：{detail}" if detail else "")
             ) from e
@@ -703,7 +859,7 @@ class MCPHttpClient:
     def _read_notifications(self) -> None:
         while not self._stop.is_set():
             req = urllib.request.Request(
-                self.url,
+                self._request_url(),
                 method="GET",
                 headers=self._http_headers(accept="text/event-stream"),
             )
@@ -736,6 +892,9 @@ class MCPHttpClient:
             except urllib.error.HTTPError as e:
                 if e.code in (404, 405, 501):
                     return  # 不支持独立通知流
+                if e.code == 401:
+                    # 长连接期间令牌过期：续期后再连，否则会拿旧令牌空转重试
+                    self._renew_auth()
                 self._stop.wait(1.0)
             except Exception:  # noqa: BLE001 —— 空闲超时/断线都按重连处理
                 if self._stop.is_set():
@@ -855,6 +1014,21 @@ def load_config(path: str) -> dict:
     if "servers" not in data or not isinstance(data["servers"], dict):
         raise MCPError(f"{path} 格式不对，应形如 {{\"servers\": {{...}}}}")
     return data
+
+
+#: 每个连接器一把续期锁：并发 401 时只让一个线程真的去刷。
+#: 并行刷会把一次性轮换的 refresh_token 用废，其余线程只能干等。
+_REFRESH_LOCKS: dict[str, threading.Lock] = {}
+_REFRESH_LOCK_GUARD = threading.Lock()
+
+
+def _refresh_lock(name: str) -> threading.Lock:
+    with _REFRESH_LOCK_GUARD:
+        lock = _REFRESH_LOCKS.get(name)
+        if lock is None:
+            lock = threading.Lock()
+            _REFRESH_LOCKS[name] = lock
+        return lock
 
 
 class MCPManager:
@@ -981,14 +1155,67 @@ class MCPManager:
         self.report = report
         return report
 
+    def _auth_refresher(self, name: str):
+        """造一个「401 → 续期令牌并写回配置」的回调。
+
+        放在管理器这一层而不是界面层：重连、重试、自动重载任何一条路径上的
+        401 都该有机会续期，而不是只有用户点按钮时才刷。
+        """
+
+        def _refresh() -> dict | None:
+            # 延迟导入：connector_store 是配置层、mcp_oauth 是协议层，
+            # 顶层互相 import 容易把循环依赖的坑埋进启动路径。
+            from core import connector_store, mcp_oauth
+
+            with _refresh_lock(name):
+                spec = connector_store.load()["servers"].get(name) or {}
+                auth = spec.get("auth") or {}
+                tokens = dict(auth.get("tokens") or {})
+                refresh_token = str(tokens.get("refresh_token") or "")
+                if not refresh_token:
+                    return None
+                # 等锁期间别人可能已经刷完了：令牌还有效就直接用新的
+                if tokens.get("access_token") and not mcp_oauth.needs_refresh(auth):
+                    return tokens
+                try:
+                    endpoints = mcp_oauth.discover(
+                        spec.get("url", ""),
+                        authorization_server=str(
+                            auth.get("authorization_server") or ""
+                        ),
+                    )
+                    fresh = mcp_oauth.refresh(
+                        endpoints,
+                        str(auth.get("client_id") or ""),
+                        str(auth.get("client_secret") or ""),
+                        refresh_token,
+                    )
+                except Exception:  # noqa: BLE001 —— 续期失败就按原 401 上抛
+                    return None
+                try:
+                    connector_store.upsert(
+                        name, {**spec, "auth": {**auth, "tokens": fresh}}
+                    )
+                except Exception:  # noqa: BLE001 —— 写盘失败也要用这次的新令牌
+                    pass
+                return fresh
+
+        return _refresh
+
     def _make_client(self, name: str, spec: dict, cwd: str):
         """按传输方式创建客户端；两种传输对外接口完全一致。"""
         if spec.get("transport") == "http":
+            auth = spec.get("auth") or {}
             return MCPHttpClient(
                 name=name,
                 url=spec.get("url", ""),
                 headers=spec.get("headers") or {},
                 timeout=float(spec.get("timeout", 30)),
+                auth=auth,
+                # OAuth 才需要续期：401 时先换新令牌再重试一次
+                on_unauthorized=(
+                    self._auth_refresher(name) if auth.get("kind") == "oauth" else None
+                ),
             )
         return MCPStdioClient(
             name=name,
@@ -1133,6 +1360,14 @@ class MCPManager:
                 "ok": True,
                 "server_info": client.server_info,
                 "tools": tools,
+                "stderr": client.stderr_tail(),
+            }
+        except AuthRequired as e:
+            # 401 不是普通失败：把建议的鉴权方式一并回给界面，用户改完就能连
+            return {
+                "ok": False,
+                "error": str(e),
+                "auth_required": e.to_dict(),
                 "stderr": client.stderr_tail(),
             }
         except Exception as e:  # noqa: BLE001 - 直接把原因回给界面
