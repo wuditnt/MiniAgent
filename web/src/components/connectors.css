@@ -385,6 +385,28 @@
   word-break: break-all;
 }
 
+/* OAuth 授权行：按钮 + 令牌到期时间 */
+.connector-oauth-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+/* 401 时的「建议改成哪种鉴权」提示条：比报错更靠前，引导用户下一步 */
+.connector-auth-tip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--bg-fff7e6);
+  border: 1px solid #ffd591;
+  color: #ad6800;
+  font-size: 13px;
+}
+
 .connector-test-stderr {
   margin: 8px 0 0;
   padding: 8px;

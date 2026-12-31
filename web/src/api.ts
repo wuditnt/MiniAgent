@@ -39,6 +39,9 @@ import type {
   WorkspaceDirData,
   WorkspaceFileData,
   WorkspaceItem,
+  WorkspaceRef,
+  WorkspaceSearchData,
+  WorkspaceStatItem,
   WorkspaceTablePage,
 } from "./types";
 
@@ -416,6 +419,36 @@ export function workspaceRawUrl(workspaceId: string, path: string): string {
   return `/api/workspace/raw?${qs}`;
 }
 
+/** @ 引用面板：按文件名 / 相对路径模糊搜索工作区文件 */
+export async function searchWorkspaceFiles(
+  workspaceId: string,
+  q: string,
+  limit = 20
+): Promise<WorkspaceSearchData> {
+  const qs = new URLSearchParams({
+    workspace_id: workspaceId,
+    q,
+    limit: String(limit),
+  });
+  const res = await req(`/api/workspace/search?${qs}`);
+  if (!res.ok) throw new Error(await readError(res));
+  return res.json();
+}
+
+/** 历史引用 chip：批量查询文件是否存在及 size/mtime（最多 50 个） */
+export async function statWorkspaceFiles(
+  workspaceId: string,
+  paths: string[]
+): Promise<WorkspaceStatItem[]> {
+  const res = await req("/api/workspace/stat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ workspace_id: workspaceId, paths: paths.slice(0, 50) }),
+  });
+  if (!res.ok) throw new Error(await readError(res));
+  return (await res.json()).items ?? [];
+}
+
 /** 文件下载地址：后端以 attachment 形式返回，浏览器直接落盘 */
 export function workspaceDownloadUrl(workspaceId: string, path: string): string {
   const qs = new URLSearchParams({ workspace_id: workspaceId, path });
@@ -655,6 +688,32 @@ export async function testConnector(spec: ConnectorSpec): Promise<ConnectorTestR
   return res.json();
 }
 
+/**
+ * 发起 OAuth 授权：服务端发现端点、（必要时）动态注册客户端，
+ * 返回授权 URL 并在本机打开浏览器。redirect_uri 指向本服务的回调路由。
+ */
+export async function startConnectorOAuth(
+  name: string,
+  resourceMetadata = ""
+): Promise<{ authorize_url: string; state: string }> {
+  const res = await req("/api/connectors/oauth/start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, resource_metadata: resourceMetadata }),
+  });
+  if (!res.ok) throw new Error(await readError(res));
+  return res.json();
+}
+
+/** 轮询授权结果：前端据此在浏览器里点完「允许」后自动刷新列表 */
+export async function fetchConnectorOAuthStatus(
+  state: string
+): Promise<{ status: "pending" | "ok" | "error" | "unknown"; error?: string; name?: string }> {
+  const res = await req(`/api/connectors/oauth/status?state=${encodeURIComponent(state)}`);
+  if (!res.ok) throw new Error(await readError(res));
+  return res.json();
+}
+
 export async function toggleConnector(name: string, enabled: boolean): Promise<void> {
   const res = await req("/api/connectors/toggle", {
     method: "POST",
@@ -876,6 +935,8 @@ export async function chatStream(
     session: string;
     workspace?: string;
     attachments?: Attachment[];
+    /** @ 引用的工作区文件（路径 + 快照元数据；内容由服务端读取） */
+    references?: WorkspaceRef[];
     approval?: ApprovalMode;
     /** 会话级模型配置：新会话（磁盘上还没有文件）首条消息时随请求落盘 */
     model_id?: string;

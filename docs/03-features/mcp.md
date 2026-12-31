@@ -106,6 +106,74 @@ HTTP（远程服务）：
 - `notifications/message`：按 `[level] data` 写入每连接 100 条的日志环，随连接器快照返回；
 - `resources/*`、`prompts/*` 的变更通知暂不消费。
 
+## 鉴权
+
+HTTP 传输支持五种鉴权方式（`servers.<name>.auth.kind`）：
+
+| kind | 行为 |
+|---|---|
+| `auto` | 先按无鉴权握手；401 时解析 `WWW-Authenticate` 给出建议方式（默认值） |
+| `none` | 不带任何凭据 |
+| `bearer` | `Authorization: Bearer <token>` |
+| `api_key` | 密钥放进自定义头或查询参数（`header` / `location` / `query_param`） |
+| `oauth` | OAuth 2.1 授权码 + PKCE，带 `resource` 参数 |
+
+stdio 连接器的凭据走 `env`，不参与这套模型（`auth.kind` 恒为 `none`）。
+
+**老配置零迁移**：只有 `headers` 的旧配置会被嗅探——`Authorization: Bearer x` 认领成
+`bearer`、`X-Api-Key: x` 认领成 `api_key`，并从 `headers` 里摘掉，避免同一份凭据
+既算 auth 又被当普通头重复注入。`Basic` 等其它 scheme 原样保留。
+
+**自动检测**的判定链只看服务端的线索，不盲目试各种头：
+
+```
+initialize → 200 → 记为 none
+          → 401 → WWW-Authenticate 含 resource_metadata → 建议 OAuth
+                  只声明 Bearer                        → 建议填令牌
+                  没有 challenge                        → 建议 API Key
+```
+
+界面的「试连」失败时会直接给出「建议改成 X」与一键切换按钮。
+
+### OAuth 授权流程
+
+```
+POST /api/connectors/oauth/start {name}
+  → 发现：Protected Resource Metadata（RFC 9728）→ AS Metadata（8414 / OIDC）
+  → 无 client_id 时动态注册（RFC 7591）
+  → 返回 authorize_url 并打开本机浏览器
+GET  /api/connectors/oauth/callback?code&state
+  → PKCE 换令牌 → 写入 connectors.json → 热加载连接器
+GET  /api/connectors/oauth/status?state   （前端轮询，完成后自动刷新列表）
+```
+
+要点：
+
+- 回调复用本服务的 GET 路由（`http://127.0.0.1:<port>/api/connectors/oauth/callback`），
+  不另起监听端口；`state` 一次性、10 分钟过期，只存内存。
+- PKCE 只用 S256；`resource` 必须带（RFC 8707），否则部分 AS 签出的令牌会被 MCP 服务端拒。
+- 动态注册拿到的 `client_id` 立刻落盘，重试授权不会重复注册。
+- **401 自动续期**：客户端遇到 401 时调用注入的续期回调，成功就重试一次；续期按连接器
+  加锁单飞，并发 401 只有一个线程真的去刷（`refresh_token` 往往一次性轮换，并行刷会互相用废）。
+
+### 落盘与导出
+
+- `connectors.json` 里的 `auth.token` / `client_secret` / `tokens.*` 在写盘前用 Windows
+  DPAPI 加密（`enc:v1:` 前缀，与当前用户 + 本机绑定）；非 Windows 或 DPAPI 不可用时回退明文，
+  依赖文件权限 600。
+- 解不开（换机器/换用户）时读成空串，要求重新填写，绝不把密文当令牌发出去。
+- 导出文件**不含任何令牌**：只保留鉴权方式、`client_id` 与掩码后的 `client_secret`。
+- `GET /api/connectors` 与导出里的密钥类字段一律掩码为 `***末4位`；保存时以 `***` 开头的值
+  表示「保留原值」。
+
+### 界面交互
+
+- **列表固定按名称排序**（中文按拼音），启停某个连接器不会让卡片跳位置；工具栏提供「全部 / 已启用 / 已禁用」筛选，与搜索框叠加生效。
+- 鉴权方式四项：`自动检测认证（含 OAuth）` / `无鉴权` / `Bearer Token` / `API Key`。选 `auto` 或 `oauth` 都会显示「发起授权」按钮——这个端点是否需要 OAuth 只有试连才知道，不必先手动切换类型。
+- 点「发起授权」会**先把当前表单落盘**（服务端是从配置里读地址去发现端点的），然后打开本机浏览器；完成后列表与表单一起刷新，`client_id`、令牌到期时间自动回填。
+- 试连返回 401 时，错误下方给出「建议改成 X」与「去授权 / 立即切换」，不把 `WWW-Authenticate` 原文直接抛给用户。
+- **保存按钮只在表单有改动时点亮**：打开或授权回填时记录一份快照，与当前值比较，避免让人误以为一直有待保存的内容。
+
 ## 密钥掩码与导入导出
 
 - `GET /api/connectors` 与导出文件里的 `env` / `headers` 一律掩码为 `***末4位`（不超过 4 位时全掩码）；
@@ -139,14 +207,15 @@ HTTP（远程服务）：
 
 ## 关键代码位置
 
-- 存储与校验：`src/core/connector_store.py`（`normalize` / `load` / `upsert` / `mask_value` / `merge_masked_env` / `export_payload`）
+- 存储与校验：`src/core/connector_store.py`（`normalize` / `load` / `upsert` / `mask_value` / `merge_masked_env` / `normalize_auth` / `seal` / `export_payload`）
+- 鉴权协议：`src/core/mcp_oauth.py`（`discover` / `register_client` / `make_pkce` / `exchange_code` / `refresh`）；客户端注入与 401 续期在 `src/core/mcp.py`（`AuthRequired` / `_apply_auth` / `_auth_refresher`）
 - 模板：`src/core/connector_presets.py`、`mcp/presets.json`
 - 客户端：`src/core/mcp.py` 的 `MCPStdioClient`、`MCPHttpClient`、`MCPServerState`、`fq_tool_name()`
 - 工具桥接：`tools_from_client()`；管理器 `MCPManager`（热加载、自动重试、通知调度）；报告 `MCPReport`
 - 命令解析：`_resolve_command()` / `_resolve_argv()`
-- 接口：`src/core/webui.py` 的 `/api/connectors`、`/test`、`/toggle`、`/retry`、`/presets`、`/export`、`/import`
+- 接口：`src/core/webui.py` 的 `/api/connectors`、`/test`、`/toggle`、`/retry`、`/presets`、`/export`、`/import`、`/oauth/start`、`/oauth/callback`、`/oauth/status`
 - demo：`mcp/mcp_demo_server.py`
-- 测试：`tests/test_connectors.py`、`tests/test_mcp_http.py`、`tests/test_mcp_cancel.py`、`tests/test_real_mcp_cancel.py`、`tests/test_stream_parallel.py`
+- 测试：`tests/test_connectors.py`、`tests/test_connector_auth.py`、`tests/test_mcp_oauth.py`、`tests/test_mcp_http.py`、`tests/test_mcp_cancel.py`、`tests/test_real_mcp_cancel.py`、`tests/test_stream_parallel.py`
 
 ## 注意事项
 

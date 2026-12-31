@@ -86,6 +86,8 @@ scripts\run_tests.bat --reinstall
 | `test_workbench.py` | 目录 / 安全 / 编码 / 图片 / HTML / MHTML / PDF / 下载 / 表格 |
 | `test_connectors.py` | 连接器：配置校验 / CRUD / 首次迁移 / 热加载与试连 / 工具开关 / 掩码与导入导出 / 模板 / HTTP 接口 |
 | `test_mcp_http.py` | MCP HTTP 传输：JSON / SSE / 超时与取消 / 工具变更自动重载 |
+| `test_connector_auth.py` | 连接器鉴权：auth 规范化 / 老配置嗅探 / 请求注入 / 401 提示 / 掩码回填 / 加密落盘 / 导出脱敏 |
+| `test_mcp_oauth.py` | MCP OAuth 2.1：发现 / 动态注册 / PKCE / 换令牌 / 端到端握手 / 401 自动续期 / 刷新 |
 | `test_skill_admin.py` | 列表 / 详情 / 启停 / 编辑（内置 403、重名拦截）/ 软删除 |
 | `test_events.py` | 只追加 / 请求可重建 / 裁剪留痕 / 开关 / 兜底 |
 | `test_model_config.py` | 厂家 spec / 三种参数风格 / 迁移 / 会话解析 |

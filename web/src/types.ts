@@ -29,6 +29,41 @@ export interface Attachment {
   size: number;
 }
 
+/** 工作区文件引用（@ 选中后随消息发送；后端按快照读取内容） */
+export interface WorkspaceRef {
+  name: string;
+  /** 相对工作区根，统一 / 分隔 */
+  path: string;
+  size: number;
+  mtime: number;
+  ext?: string;
+  mime?: string;
+  /** 注入方式（后端解析后回填）：inline 全文 / image 多模态 / path 仅路径 */
+  mode?: "inline" | "image" | "path";
+  /** 发送时文件与客户端快照不一致 */
+  changed?: boolean;
+}
+
+/** GET /api/workspace/search 的条目 */
+export interface WorkspaceSearchItem extends WorkspaceRef {
+  ext: string;
+}
+
+/** GET /api/workspace/search 返回 */
+export interface WorkspaceSearchData {
+  items: WorkspaceSearchItem[];
+  truncated: boolean;
+  took_ms: number;
+}
+
+/** POST /api/workspace/stat 的条目 */
+export interface WorkspaceStatItem {
+  path: string;
+  exists: boolean;
+  size: number;
+  mtime: number;
+}
+
 /** 工具产出的图片：本轮生成、已落在工作区里的文件（气泡下方缩略图条） */
 export interface Artifact {
   /** 相对工作区根的路径（/ 分隔） */
@@ -192,6 +227,8 @@ export interface ChatItem {
   reason?: string;
   /** 用户消息的附件（图片 / 文件），供前端展示 */
   attachments?: Attachment[];
+  /** 用户消息引用的工作区文件（@ 选择），历史回放展示引用 chip */
+  references?: WorkspaceRef[];
   /** 本轮工具生成的图片（保留在气泡下方，历史回放同样可见） */
   artifacts?: Artifact[];
   /** 消息时间（秒级时间戳）：工具栏里展示「今天 23:08」 */
@@ -226,6 +263,8 @@ export interface HistoryMessage {
   sec?: number;
   /** 用户消息的附件元数据 */
   attachments?: Attachment[];
+  /** 用户消息引用的工作区文件（老会话没有） */
+  references?: WorkspaceRef[];
   /** 该轮工具产出的图片（老会话可能没有） */
   artifacts?: Artifact[];
   /** 消息时间（秒级时间戳），老会话可能没有 */
@@ -670,6 +709,8 @@ export interface ConnectorInfo {
   env: Record<string, string>;
   /** 自定义请求头（值为掩码） */
   headers: Record<string, string>;
+  /** 鉴权配置（密钥类字段为掩码） */
+  auth: ConnectorAuth;
   timeout: number;
   enabled: boolean;
   dangerous: boolean;
@@ -711,6 +752,38 @@ export interface ConnectorsData {
 }
 
 /** 新增/编辑连接器提交的字段 */
+/** 鉴权方式：auto = 连接时按 401 的 WWW-Authenticate 自动判定 */
+export type ConnectorAuthKind = "auto" | "none" | "bearer" | "api_key" | "oauth";
+
+/** OAuth 运行时缓存的令牌（服务端只回传掩码） */
+export interface ConnectorAuthTokens {
+  access_token?: string;
+  refresh_token?: string;
+  token_type?: string;
+  expires_at?: number;
+  scope?: string;
+}
+
+/**
+ * 连接器鉴权配置：字段名固定、不随 kind 变化，
+ * 这样切换方式时用户已填的值不会丢。
+ */
+export interface ConnectorAuth {
+  kind: ConnectorAuthKind;
+  /** bearer / api_key 共用的密钥 */
+  token?: string;
+  /** api_key：注入位置与名称 */
+  header?: string;
+  location?: "header" | "query";
+  query_param?: string;
+  /** oauth：留空则走自动发现 + 动态注册 */
+  client_id?: string;
+  client_secret?: string;
+  scopes?: string[];
+  authorization_server?: string;
+  tokens?: ConnectorAuthTokens;
+}
+
 export interface ConnectorSpec {
   name: string;
   display_name?: string;
@@ -722,6 +795,8 @@ export interface ConnectorSpec {
   headers?: Record<string, string>;
   cwd?: string;
   env?: Record<string, string>;
+  /** 鉴权配置（stdio 连接器不使用，凭据走 env） */
+  auth?: ConnectorAuth;
   timeout?: number;
   enabled?: boolean;
   dangerous?: boolean;
@@ -731,6 +806,13 @@ export interface ConnectorSpec {
 export interface ConnectorTestResult {
   ok: boolean;
   error?: string;
+  /** 401 时给出：建议切换到哪种鉴权（含 OAuth 发现的线索） */
+  auth_required?: {
+    hint: string;
+    resource_metadata?: string;
+    realm?: string;
+    challenge?: string;
+  };
   stderr?: string[];
   server_info?: Record<string, unknown>;
   tools?: { name: string; description: string }[];

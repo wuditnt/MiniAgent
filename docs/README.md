@@ -60,7 +60,7 @@ docs/
 │   ├── attachments.md            图片与文件附件
 │   ├── skills.md                 技能系统
 │   ├── tools.md                  工具系统与工具档位
-│   ├── mcp.md                    MCP 连接
+│   ├── mcp.md                    MCP 连接与鉴权
 │   ├── subagent.md               子智能体（委派）
 │   ├── memory.md                 三层记忆系统
 │   ├── sandbox.md                沙箱与安全边界
